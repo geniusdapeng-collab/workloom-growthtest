@@ -67,8 +67,13 @@ const emitFromDurationBridge = (event: DurationProjectionEvent): void => {
   studioBridgeScopes.getStore()?.onDurationEvent(event);
 };
 
+interface CreativeThemeGeneratorLike {
+  generate?: (...args: unknown[]) => unknown;
+}
+
 /** vendor 引擎暴露的最小结构（HyperrealitySystem 实例方法） */
 interface HyperrealitySystemLike {
+  creativeThemeGenerator?: CreativeThemeGeneratorLike;
   create(
     intent: string,
     metadata: Record<string, unknown>,
@@ -267,6 +272,27 @@ export function packageAuditOptions(
       ? { targetDuration: Number(targetDuration) }
       : {}),
     ...(platform ? { platform } : {}),
+  };
+}
+
+function isProjectCreativeIntensity(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
+/**
+ * 用项目显式创意强度统一生成主题口径。返回新对象，不改写 vendor 生成结果；
+ * 只在强度是真实的 [0,1] 有限数字时覆盖任务值，缺失/非法输入保持原样。
+ */
+function applyProjectCreativeIntensity(result: unknown, creativeIntensity: unknown): unknown {
+  if (!isProjectCreativeIntensity(creativeIntensity)) return result;
+  if (!result || typeof result !== "object" || Array.isArray(result)) return result;
+  const theme = result as Record<string, unknown>;
+  if (!Array.isArray(theme.tasks)) return { ...theme };
+  return {
+    ...theme,
+    tasks: theme.tasks.map((task) => task && typeof task === "object" && !Array.isArray(task)
+      ? { ...(task as Record<string, unknown>), creative_style: creativeIntensity }
+      : task),
   };
 }
 
@@ -699,6 +725,19 @@ export class VideoStudio {
           maxSingleShot,
           minSingleShot
         );
+        /**
+         * 项目显式 metadata.creativeIntensity 是主题与后续需求/脚本的共同口径。
+         * 在主题确认前统一生成任务；外层包装确保 checkpoint 复用的主题结果同样被归一化。
+         * 仅接受真实有限 [0,1] 数字，其他输入不改写，且不修改 vendor 返回的原始结果对象。
+         */
+        const explicitCreativeIntensity = metadata.creativeIntensity;
+        const themeGenerator = system.creativeThemeGenerator;
+        if (isProjectCreativeIntensity(explicitCreativeIntensity) && themeGenerator
+          && typeof themeGenerator.generate === "function") {
+          const originalGenerate = themeGenerator.generate;
+          themeGenerator.generate = async (...args: unknown[]) =>
+            applyProjectCreativeIntensity(await originalGenerate.apply(themeGenerator, args), explicitCreativeIntensity);
+        }
 
         await emit({ kind: "pipeline.started", projectId: input.projectId, runId: null });
         /**

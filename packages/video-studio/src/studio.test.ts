@@ -13,6 +13,10 @@ const repoRoot = resolve(import.meta.dirname, "../../..");
 const studioMocks = vi.hoisted(() => ({
   construct: vi.fn(),
   create: vi.fn(),
+  themeGenerate: vi.fn(),
+  currentSystem: null as null | {
+    creativeThemeGenerator: { generate: (...args: unknown[]) => unknown };
+  },
   installed: [] as string[],
   disposed: [] as string[],
   failInstall: "",
@@ -30,7 +34,13 @@ vi.mock("node:module", async (importOriginal) => {
         apply(target, thisArg, args: [string]) {
           if (args[0].endsWith("/vendor/supermickey/hyperreality-system/index.js")) {
             return { HyperrealitySystem: class {
-              constructor() { studioMocks.construct(); }
+              creativeThemeGenerator = {
+                generate: (...args: unknown[]) => studioMocks.themeGenerate(...args)
+              };
+              constructor() {
+                studioMocks.construct();
+                studioMocks.currentSystem = this;
+              }
               create(...input: unknown[]) { return studioMocks.create(...input); }
             } };
           }
@@ -83,6 +93,8 @@ vi.mock("./duration-rules.js", () => ({
 beforeEach(() => {
   studioMocks.construct.mockReset();
   studioMocks.create.mockReset();
+  studioMocks.themeGenerate.mockReset();
+  studioMocks.currentSystem = null;
   studioMocks.installed.length = 0;
   studioMocks.disposed.length = 0;
   studioMocks.failInstall = "";
@@ -312,6 +324,92 @@ describe("VideoStudio 确认作用域与装配清理", () => {
     studioMocks.create.mockResolvedValue(result);
     expect(await studio(async () => ({ approved: true })).runPreproduction({ projectId: "p", intent: "intent" })).toBe(result);
     expect(studioMocks.disposed).toEqual([...studioMocks.installed].reverse());
+  });
+});
+
+describe("项目创意强度统一生成主题口径", () => {
+  const generatedThemes = () => ({
+    meta: { total_tasks: 2 },
+    tasks: [
+      { type: "展台纪实", theme: "灯光亮起", creative_style: 0.6 },
+      { type: "人群纪实", theme: "人群散场", creative_style: 0.3 },
+    ],
+  });
+  const themeInput = "展台灯光依次亮起，最后人群散场。";
+
+  function useGenerateResult(): void {
+    studioMocks.create.mockImplementation(async () => {
+      const theme = await studioMocks.currentSystem!.creativeThemeGenerator.generate(themeInput);
+      return { success: true, stages: { creativeTheme: { data: theme } } };
+    });
+  }
+
+  function themeData(result: Awaited<ReturnType<VideoStudio["runPreproduction"]>>): unknown {
+    return (result.stages?.creativeTheme as { data?: unknown } | undefined)?.data;
+  }
+
+  it.each([0, 0.2, 0.95, 1])("显式项目创意强度 %s 在主题确认前写入每个生成任务", async (creativeIntensity) => {
+    const generated = generatedThemes();
+    const original = structuredClone(generated);
+    studioMocks.themeGenerate.mockResolvedValue(generated);
+    useGenerateResult();
+    const result = await studio(async () => ({ approved: true })).runPreproduction({
+      projectId: "P-theme-intensity",
+      intent: themeInput,
+      metadata: { creativeIntensity },
+    });
+    const theme = themeData(result) as { tasks: Array<{ creative_style: unknown }> };
+    expect(theme.tasks.map(task => task.creative_style)).toEqual([creativeIntensity, creativeIntensity]);
+    expect(theme).not.toBe(generated);
+    expect(theme.tasks).not.toBe(generated.tasks);
+    expect(theme.tasks[0]).not.toBe(generated.tasks[0]);
+    expect(theme.tasks[1]).not.toBe(generated.tasks[1]);
+    expect(generated).toEqual(original);
+  });
+
+  it.each([
+    ["undefined", undefined],
+    ["null", null],
+    ["NaN", Number.NaN],
+    ["Infinity", Number.POSITIVE_INFINITY],
+    ["-1", -1],
+    ["1.5", 1.5],
+    ["string", "0.5"],
+  ])("无效显式创意强度 %s 保留模型生成值", async (_label, creativeIntensity) => {
+    const generated = generatedThemes();
+    const original = structuredClone(generated);
+    studioMocks.themeGenerate.mockResolvedValue(generated);
+    useGenerateResult();
+    const result = await studio(async () => ({ approved: true })).runPreproduction({
+      projectId: "P-theme-intensity-invalid",
+      intent: themeInput,
+      metadata: { creativeIntensity },
+    });
+    expect(themeData(result)).toEqual(original);
+    expect((themeData(result) as typeof generated).tasks.map(task => task.creative_style)).toEqual([0.6, 0.3]);
+    expect(generated).toEqual(original);
+  });
+
+  it("归一化不修改原结果，第二次归一化结果不变", async () => {
+    const generated = generatedThemes();
+    const original = structuredClone(generated);
+    studioMocks.themeGenerate.mockResolvedValue(generated);
+    let first: unknown;
+    studioMocks.create.mockImplementation(async () => {
+      first = await studioMocks.currentSystem!.creativeThemeGenerator.generate(themeInput);
+      studioMocks.themeGenerate.mockResolvedValue(first);
+      const second = await studioMocks.currentSystem!.creativeThemeGenerator.generate(themeInput);
+      return { success: true, stages: { creativeTheme: { data: first, repeated: second } } };
+    });
+    const result = await studio(async () => ({ approved: true })).runPreproduction({
+      projectId: "P-theme-intensity-idempotent",
+      intent: themeInput,
+      metadata: { creativeIntensity: 0.2 },
+    });
+    const stage = result.stages?.creativeTheme as { data?: unknown; repeated?: unknown };
+    expect(stage.repeated).toEqual(first);
+    expect((stage.repeated as typeof generated).tasks.map(task => task.creative_style)).toEqual([0.2, 0.2]);
+    expect(generated).toEqual(original);
   });
 });
 
