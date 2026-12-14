@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join, resolve } from "node:path";
-import { auditRhythmPlan, rhythmSfxPlacements, rhythmTrimFilters, type RhythmPlanInput, type RhythmSegment } from "../../packages/video-studio/src/rhythm-plan.js";
+import { allocateRhythmFrames, auditRhythmPlan, rhythmSfxPlacements, rhythmTrimFilters, type RhythmPlanInput, type RhythmSegment } from "../../packages/video-studio/src/rhythm-plan.js";
 import { buildSfxArgs } from "../../packages/video-studio/src/sfx-synth.js";
 export interface RhythmEditSource {
   sourceId: string; file: string; lockTrim?: boolean; hasSpeech?: boolean;
@@ -19,6 +19,9 @@ export async function executeRhythmSound(input: {
   const sourceSha256 = await rhythmFileSha256(input.file), sourceMedia = rhythmMediaFacts(input.file, input.ffprobe);
   const plan = auditRhythmPlan(input.plan).plan!;
   if (Math.abs(sourceMedia.videoSeconds - plan.totalSeconds) > 1 / sourceMedia.fps + 0.005) throw new Error("RHYTHM_SOUND_TIMELINE_MISMATCH");
+  // Delays are written in milliseconds. An effect placed at (or rounded to)
+  // the first sample beyond the picture cannot be certified as audible.
+  if (placements.some(mark => Math.round(mark.atSec * 1000) >= sourceMedia.videoSeconds * 1000)) throw new Error("RHYTHM_SOUND_CUE_INVALID");
   const attemptDir = join(input.outputDir, `sound-${plan.inputSha256.slice(0, 12)}-${randomUUID()}`);
   mkdirSync(attemptDir, { recursive: true });
   let completed = false;
@@ -102,13 +105,14 @@ export async function executeRhythmEdit(input: {
     protectedRanges: [...(segment.protectedRanges ?? []), ...(originals[index]!.protectedRanges ?? [])],
   })) };
   const sourceDurationsSeconds = Object.fromEntries(originals.map((source) => [source.sourceId, source.media.videoSeconds]));
-  const before = auditRhythmPlan(plan, { sourceDurationsSeconds, frameToleranceSeconds: 1 / input.fps + 0.005 });
+  const before = auditRhythmPlan(plan, { sourceDurationsSeconds, frameToleranceSeconds: Math.min(0.2, 1 / input.fps) });
   if (!before.pass || !before.plan) throw new Error(`RHYTHM_SOURCE_CONTRACT_FAILED: ${before.issues.filter((issue) => issue.severity === "error").map((issue) => `${issue.segmentId ?? "film"}/${issue.code}: ${issue.detail}`).join("; ")}`);
   for (const [index, segment] of plan.segments.entries()) {
     const source = originals[index]!;
-    const changedRange = segment.inSeconds > 1 / input.fps || segment.outSeconds < source.media.videoSeconds - 1 / input.fps;
+    const changedRange = segment.inSeconds > 1e-6 || segment.outSeconds < source.media.videoSeconds - 1e-6;
     if (changedRange && source.hasSpeech && !segment.protectedRanges?.some((range) => range.kind === "speech")) throw new Error(`RHYTHM_SPEECH_PROTECTION_REQUIRED: ${segment.id}: declare the complete spoken intervals before trimming`);
   }
+  const allocated = allocateRhythmFrames(before.plan, input.fps);
   // A failed attempt cannot leave a mix of current and earlier output slices.
   const attemptDir = join(input.outputDir, `attempt-${before.plan.inputSha256.slice(0, 12)}-${randomUUID()}`);
   mkdirSync(attemptDir, { recursive: true });
@@ -120,7 +124,16 @@ export async function executeRhythmEdit(input: {
       const source = originals[index]!, output = join(attemptDir, `segment-${String(index + 1).padStart(3, "0")}.mp4`);
       if (originals.some((entry) => entry.file === resolve(output))) throw new Error("RHYTHM_OUTPUT_OVERWRITES_SOURCE");
       const temp = output.replace(/\.mp4$/i, `.pending-${randomUUID()}.mp4`); pending.push(temp);
-      const filters = rhythmTrimFilters(segment);
+      const frames = allocated[index]!;
+      const outSeconds = Math.min(segment.outSeconds, segment.inSeconds + frames / input.fps);
+      const filters = rhythmTrimFilters({ inSeconds: segment.inSeconds, outSeconds });
+      // Sample the requested source interval at its real offset, including
+      // cuts between two native frames. Do not independently round clip lengths.
+      filters.video = [
+        "settb=AVTB", "setpts=PTS-STARTPTS-" + segment.inSeconds.toFixed(6) + "/TB",
+        "fps=" + input.fps + ":start_time=0:round=up:eof_action=pass",
+        "trim=end_frame=" + frames, "setpts=PTS-STARTPTS",
+      ].join(",");
       const args = ["-y", "-i", source.file, "-map", "0:v:0", "-vf", filters.video, "-r", String(input.fps), "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"];
       if (source.media.hasAudio) args.push("-map", "0:a:0", "-af", filters.audio, "-c:a", "aac", "-b:a", "192k");
       else args.push("-an");
@@ -128,23 +141,21 @@ export async function executeRhythmEdit(input: {
       execFileSync(input.ffmpeg, args, { stdio: ["ignore", "pipe", "pipe"], maxBuffer: 8 * 1024 * 1024 });
       const media = rhythmMediaFacts(temp, input.ffprobe);
       if (source.media.hasAudio && !media.hasAudio) throw new Error(`RHYTHM_PROGRAMME_AUDIO_LOST: ${segment.id}`);
-      if (Math.abs(media.fps - input.fps) > 0.001 || Math.abs(media.videoSeconds - segment.durationSeconds) > 1 / input.fps + 0.005) throw new Error(`RHYTHM_TRIM_CLOCK_MISMATCH: ${segment.id}`);
+      if (Math.abs(media.fps - input.fps) > 0.001 || media.videoFrames !== frames) throw new Error(`RHYTHM_TRIM_CLOCK_MISMATCH: ${segment.id}`);
       if (media.width !== source.media.width || media.height !== source.media.height) throw new Error(`RHYTHM_NATIVE_CANVAS_CHANGED: ${segment.id}`);
       execFileSync(input.ffmpeg, ["-v", "error", "-xerror", "-i", temp, "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"], { stdio: ["ignore", "pipe", "pipe"], maxBuffer: 8 * 1024 * 1024 });
       if (await rhythmFileSha256(source.file) !== source.sha256) throw new Error(`RHYTHM_SOURCE_CHANGED_DURING_EDIT: ${segment.id}`);
       const sha256 = await rhythmFileSha256(temp); renameSync(temp, output); outputs.push({ file: output, sha256, media });
     }
     const actualDurationsSeconds = outputs.map((output) => output.media.videoSeconds);
-    const audit = auditRhythmPlan(plan, { sourceDurationsSeconds, actualDurationsSeconds, frameToleranceSeconds: 1 / input.fps + 0.005 });
-    if (!audit.pass) throw new Error("RHYTHM_OUTPUT_CONTRACT_FAILED");
+    const audit = auditRhythmPlan(plan, { sourceDurationsSeconds, actualDurationsSeconds, frameToleranceSeconds: Math.min(0.2, 1 / input.fps) });
+    if (!audit.pass || !audit.measured) throw new Error("RHYTHM_OUTPUT_CONTRACT_FAILED: " + audit.issues.map(item => item.code).join(", "));
     const reportFile = join(attemptDir, "rhythm-receipt.json");
     writeFileSync(reportFile, `${JSON.stringify({ schemaVersion: "workloom.rhythm-edit/v1", at: new Date().toISOString(),
-      audit, originals, outputs, originalSpeed: 1, pictureAndAudioSameRanges: true, soundCueExecution: "unverified", qualityReviewPerformed: false }, null, 2)}\n`, "utf8");
+      audit, allocatedFrames: allocated, originals, outputs, originalSpeed: 1, pictureAndAudioSameRanges: true, soundCueExecution: "unverified", qualityReviewPerformed: false }, null, 2)}\n`, "utf8");
     completed = true;
-    let seconds = 0;
-    return { clips: outputs.map((output) => output.file), actualDurationsSeconds,
-      cutTimesSeconds: actualDurationsSeconds.slice(0, -1).map((duration) => { seconds += duration; return seconds; }),
-      durationSeconds: actualDurationsSeconds.reduce((sum, duration) => sum + duration, 0), reportFile };
+    return { clips: outputs.map(output => output.file), actualDurationsSeconds,
+      cutTimesSeconds: audit.measured.cuts, durationSeconds: audit.measured.totalSeconds, reportFile };
   } finally {
     for (const file of pending) if (existsSync(file)) rmSync(file);
     if (!completed) rmSync(attemptDir, { recursive: true, force: true });

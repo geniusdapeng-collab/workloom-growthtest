@@ -179,3 +179,27 @@ describe("写回：消除 duration / timing 双字段分叉", () => {
     expect(applied[1]!.timing.end).toBe(30);
   });
 });
+
+describe("原稿节奏比例", () => {
+  it.each([
+    { seconds: [4, 6, 10], targetSeconds: 30, expected: [6, 9, 15] },
+    { seconds: [10, 10, 10], targetSeconds: 21, expected: [7, 7, 7] },
+    { seconds: [1.5, 2.5, 3.5], targetSeconds: 30, expected: [6, 10, 14] },
+    { seconds: [1, 6, 20], targetSeconds: 24, maxSeconds: 12, expected: [4, 8, 12] },
+  ])("保留原始权重并夹紧模型边界 $seconds", ({ seconds, targetSeconds, expected, maxSeconds }) => {
+    const cards = seconds.map((value, index) => shot(String(9 - index), value));
+    const result = projectShotDurations(cards, { targetSeconds, maxSeconds });
+    expect(result.ok).toBe(true);
+    expect(result.entries.map(entry => entry.seconds)).toEqual(expected);
+    expect(result.entries.map(entry => entry.planSeconds)).toEqual(seconds);
+  });
+  it("不将先后镜号字典序当成戏剧权重", () => {
+    const shots = ["z", "a", "b"].map(id => shot(id, 10));
+    expect(projectShotDurations(shots, { targetSeconds: 22 }).entries.map(row => row.seconds)).toEqual([8, 7, 7]);
+  });
+  it("台词需要额外时间时其余镜头仍按比例缩放", () => {
+    const cards = [shot("a", 3, "字".repeat(22)), shot("b", 10), shot("c", 20)];
+    const result = projectShotDurations(cards, { targetSeconds: 26 });
+    expect(result.entries.map(entry => entry.seconds)).toEqual([8, 6, 12]);
+  });
+});

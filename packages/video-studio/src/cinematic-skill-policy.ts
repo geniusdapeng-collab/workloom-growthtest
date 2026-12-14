@@ -105,7 +105,7 @@ export function affirmativeSkillText(raw: string): string {
   return withoutNegativeBlocks.split(/[。；;\n]+/).flatMap((sentence) => {
     const contrasts = sentence.split(/但是|然而|不过|而是|但|\bbut\b|\binstead\b/gi);
     return contrasts.map((clause) => {
-      const match = /禁止|避免|不要|不得|不能|不许|无需|没有|未见|无(?:需|任何)?|不(?:要|再)?(?=[\u4e00-\u9fff])|\b(?:no|not|never|without|avoid)\b/i.exec(clause);
+      const match = /禁止|避免|不要|不得|不能|不许|无需|没有|未见|无(?!人机|穷|限|边|缝)(?:需|任何)?|不(?:要|再)?(?=[\u4e00-\u9fff])|\b(?:no|not|never|without|avoid)\b/i.exec(clause);
       return (match ? clause.slice(0, match.index) : clause).trim();
     });
   }).filter(Boolean).join("；");
@@ -113,28 +113,36 @@ export function affirmativeSkillText(raw: string): string {
 
 export function normalizeCinematicSkillShot(shot: Card): { shot: Card; subject: SkillSubject } {
   const fields = shot.fields && typeof shot.fields === "object" && !Array.isArray(shot.fields) ? shot.fields as Card : {};
-  const field = (key: string): unknown => shot[key] ?? fields[key];
+  const labels: Record<string, string> = {
+    scene: "场景", description: "画面描述", subject: "主体", action: "动作", composition: "构图",
+    character: "角色", shotScale: "景别", camera_movement: "运镜", emotion: "情绪",
+  };
+  const field = (key: string): unknown => {
+    const alias = labels[key];
+    return shot[key] ?? fields[key] ?? (alias && (shot[alias] ?? fields[alias]));
+  };
   const subjectValue = field("subject");
   const explicit = subjectValue && typeof subjectValue === "object" && !Array.isArray(subjectValue) ? subjectValue as Card : {};
-  const description = [field("description"), field("scene"), field("sceneDescription"), field("action"), field("composition"), subjectValue].map(textOf).join(" ");
+  const description = [field("description"), field("scene"), field("sceneDescription"), field("sceneDesc"), field("action"), field("composition"), subjectValue].map(textOf).join(" ");
   const character = textOf(field("character") ?? field("characters")).trim();
   const noPerson = explicit.hasPerson === false || explicit.count === 0
     || /^(?:none|object|product|environment|landscape)$/i.test(String(explicit.kind ?? ""))
-    || /无人(?!机)(?:物|出镜)?|没有(?:人|人物)|不(?:出现|拍摄)(?:人|人物)|空镜|无(?:人像|角色)|\bno (?:people|person|human|character)s?\b|\bempty (?:room|office)\b/i.test(description)
-    || /^(?:none|无|无人|无人物|无角色)$/i.test(character);
+    || /只拍空景|纯空景|禁止(?:任何)?人物入镜|无人(?!机)(?:物|出镜)?|没有(?:人|人物)|不(?:出现|拍摄)(?:人|人物)|空镜|无(?:人像|角色)|\bno (?:people|person|human|character)s?\b|\bempty (?:room|office)\b/i.test(description)
+    || /^(?:none|null|n\/a|无|无人|无人物|无角色|不适用)$|无人物出镜|本镜为空镜|无角色出场/i.test(character);
   const positive = affirmativeSkillText(description);
   const hasPerson = !noPerson && (explicit.hasPerson === true || /^(?:person|human)$/i.test(String(explicit.kind ?? ""))
     || Boolean(character)
     || /人物|主角|女主|男主|女人|男人|女性|男性|女孩|男孩|老人|儿童|孩子|演员|游客|工人|医生|护士|士兵|她|他(?!人)|\b(?:person|woman|man|girl|boy|actor|actress|people)\b/i.test(positive));
   const scaleText = [field("composition"), field("shotScale"), description].map(textOf).join(" ");
-  const shotScale = /大特写|特写|近景|\bclose[ -]?up\b/i.test(scaleText) ? "close"
+  const shotScale = /大特写|特写|微距|近景|\bclose[ -]?up\b/i.test(scaleText) ? "close"
     : /远景|大全景|航拍|空镜|\bwide\b|\baerial\b/i.test(scaleText) ? "wide" : hasPerson ? "medium" : "unknown";
   const hiddenFace = explicit.faceVisible === false
     || /不露(?:脸|面部)|看不(?:到|见)(?:脸|面部)|背影|背对镜头|仅(?:拍|见|有)?(?:手部|双手|背部)|只有(?:双手|手部)|\b(?:back view|face hidden|hands only)\b/i.test(description);
   const faceVisible = hasPerson && !hiddenFace && (explicit.faceVisible === true || shotScale !== "wide");
   const camera = field("camera");
   const cameraRecord = camera && typeof camera === "object" && !Array.isArray(camera) ? camera as Card : {};
-  const movement = affirmativeSkillText(textOf(field("camera_movement") ?? field("cameraMovement") ?? cameraRecord.movement ?? field("cameraString") ?? camera));
+  const cameraInput = textOf(field("camera_movement") ?? field("cameraMovement") ?? cameraRecord.movement ?? field("cameraString") ?? camera);
+  const movement = affirmativeSkillText(cameraInput);
   const mood = affirmativeSkillText(textOf(field("mood") ?? field("emotion") ?? (field("emotional_target") as Card | undefined)?.emotion));
   return {
     subject: { hasPerson, faceVisible, shotScale },
@@ -147,6 +155,10 @@ export function normalizeCinematicSkillShot(shot: Card): { shot: Card; subject: 
       mood, emotion: mood, emotional_target: { emotion: mood }, prompt: "",
       camera: { ...cameraRecord, movement },
       cameraMovement: movement,
+      cameraString: movement,
+      camera_movement: movement,
+      // 只有否定约束时，不能利用情绪回退到被禁的机位。
+      _cameraProhibitedOnly: Boolean(cameraInput.trim() && !movement),
     },
   };
 }
@@ -177,6 +189,17 @@ function validCandidate(candidate: RankedCinematicSkill, meta: Card, subject: Sk
   const cameraMode = String(meta.cameraMode ?? "any");
   if (cameraMode !== "any" && skill.camera_modes.length && !skill.camera_modes.includes("any") && !skill.camera_modes.includes(cameraMode)) return false;
   return true;
+}
+
+// Keep only photographic instructions for an empty frame. The library can
+// describe a cast and a plot even in a cinematography (non-acting) entry.
+function emptyFrameTechnique(context: string): string {
+  const introducesCast = /人物|演员|主角|角色|男女|孩子|父子|母女|情侣|父亲|母亲|父母|男性|女性|男人|女人|士兵|战友|他们|她们|人的|人群|台词|对白|战争|死亡|处决|梳头|喝酒|肢体|头发|表情|双手|手与手|眼神|眼泪|视线|注视|背影|发丝|头部|面部|正脸|嘴唇|相拥|拥抱|手指|面孔|特写脸|\b(?:person|actor|man|woman|soldier|face|child|hand)s?\b/i;
+  const technique = /推近|推拉|平移|横移|缓推|拉远|速度|构图|前景|景深|光比|曝光|过曝|焦外|逆光|透光|明暗|反射|镜位|景别|机位|光圈|快门|镜头运动|环绕|航拍|调焦|对焦|运镜|摇移|稳定器|焦点|焦距|长焦|变焦|微距|广角|手持|斯坦尼康|跟拍|俯拍|斜光|背光|阴影|色温|留白|色调|亮度|景物/;
+  return context.split("\n").filter(line =>
+    !/^\s*(?:◆|情绪设计|镜头手法|禁止词|---|时间轴)/.test(line)
+    && !introducesCast.test(line) && technique.test(line)
+  ).join("\n");
 }
 
 function parseSelection(raw: unknown, candidates: RankedCinematicSkill[]): Array<{ file: string; reason: string }> {
@@ -210,16 +233,38 @@ export async function planCinematicSkills(
   const assignment = router.assignFilmDirector(blueprint);
   const director = assignment.source === "default" ? "" : assignment.director;
   const plan = new Map<string, CinematicSkillPlan>();
+  const usage: Record<string, number> = Object.create(null);
+  const inheritedIntensity = blueprint.creativeIntensity ?? (blueprint.config as Card | undefined)?.creativeIntensity
+    ?? (blueprint._metadata as Card | undefined)?.creativeIntensity;
   for (const shot of shots) {
     const shotId = String(shot.shotId ?? shot.shot_id ?? "").trim();
     if (!shotId || plan.has(shotId)) throw new CinematicSkillError("SKILL_SHOT_ID_INVALID", "镜头 id 必须非空且唯一");
     const normalized = normalizeCinematicSkillShot(shot);
+    const intensity = shot._creativeIntensity ?? shot.creativeIntensity ?? inheritedIntensity;
     const meta: Card = {
       ...router.normalizeShotMeta(normalized.shot, { assignedDirector: director, filmGenre: blueprint.genre ?? blueprint.type ?? "" }),
       subject: normalized.subject,
+      ...(typeof intensity === "number" && Number.isFinite(intensity) && intensity >= 0 && intensity <= 1 ? { intensity } : {}),
     };
-    const candidates = router.matchSkillsV2(meta, { limit: Number.MAX_SAFE_INTEGER, minScore: 5 })
-      .filter((candidate) => validCandidate(candidate, meta, normalized.subject)).slice(0, 8);
+    const available = normalized.shot._cameraProhibitedOnly ? [] : router.matchSkillsV2(meta, {
+      limit: Number.MAX_SAFE_INTEGER, minScore: 5, usedSkillRatio: { ...usage },
+    }).filter(candidate => validCandidate(candidate, meta, normalized.subject));
+    const textFor = (candidate: RankedCinematicSkill) => router.buildSkillContextText([candidate], {
+      shotScale: normalized.subject.shotScale, duration: Number(shot.duration ?? 0),
+    });
+    const emptyFrameBodies = new Map<string, string>();
+    const candidates: RankedCinematicSkill[] = [];
+    for (const candidate of available) {
+      if (!normalized.subject.hasPerson) {
+        const raw = textFor(candidate);
+        if (!raw.trim()) throw new CinematicSkillError("SKILL_CONTEXT_MISSING", shotId + " 技能正文缺失", "unverified");
+        const neutral = emptyFrameTechnique(raw);
+        if (!neutral) continue;
+        emptyFrameBodies.set(candidate.skill.file, neutral);
+      }
+      candidates.push(candidate);
+      if (candidates.length === 8) break;
+    }
     let selected = candidates.slice(0, 2).map((candidate) => ({ file: candidate.skill.file, reason: "" }));
     if (candidates.length && options.llmCaller) {
       options.beforeExternalCall?.();
@@ -227,18 +272,18 @@ export async function planCinematicSkills(
         "为原镜头选择最多两个摄影/表演技能。只选与主体、景别、动作、情绪、运镜相容的技法；不能新增人物、动作、道具、光源或场景。",
         "如果没有合适项，返回 {\"picks\":[]}，这表示不适用；不得为凑数选择。每个选择须含 file 和 reason。",
         `原镜头：${JSON.stringify(shot)}`,
-        `候选：${JSON.stringify(candidates.map(({ skill, reasons }) => ({ file: skill.file, domain: skill.domain, summary: skill.oneLiner ?? "", reasons })))}`,
+        `候选：${JSON.stringify(candidates.map(({ skill, reasons }) => ({ file: skill.file, domain: skill.domain, summary: emptyFrameBodies.get(skill.file) ?? skill.oneLiner ?? "", reasons })))}`,
         '输出格式：{"picks":[{"file":"候选完整文件名","reason":"具体适用依据"}]}',
       ].join("\n")), candidates);
     }
     const matches = selected.map(({ file }) => candidates.find(({ skill }) => skill.file === file)!);
+    for (const { skill } of matches) usage[skill.file] = (usage[skill.file] ?? 0) + 1 / shots.length;
     // vendor 会整块舍弃超预算的第二技能；逐项取正文，确保每个 matched 真正进入融合输入。
     const perSkillBudget = matches.length ? Math.floor((1560 - (matches.length - 1) * 2) / matches.length) : 0;
     const content = matches.map((candidate) => {
       const label = `技能来源：${candidate.skill.file}\n`;
-      const body = boundCinematicSkillContext(router.buildSkillContextText([candidate], {
-        shotScale: normalized.subject.shotScale, duration: Number(shot.duration ?? 0),
-      }), perSkillBudget - label.length);
+      const compatible = emptyFrameBodies.get(candidate.skill.file) ?? textFor(candidate);
+      const body = boundCinematicSkillContext(compatible, perSkillBudget - label.length);
       if (!body) throw new CinematicSkillError("SKILL_CONTEXT_MISSING", `${shotId} 的 ${candidate.skill.file} 没有可用上下文`, "unverified");
       return label + body;
     }).join("\n\n");

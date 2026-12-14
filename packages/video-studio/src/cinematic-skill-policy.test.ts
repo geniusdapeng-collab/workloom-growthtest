@@ -181,3 +181,69 @@ describe("技能文本 QC 的否定与预算", () => {
     expect(() => boundCinematicSkillContext(text, 0)).toThrow("SKILL_CONTEXT_BUDGET_INVALID");
   });
 });
+
+describe("摄影选卡与本片约束保持一致", () => {
+  it("无人机航拍可以有人，画面中无人物与无穷碧含义不同", () => {
+    const result = normalizeCinematicSkillShot({ scene: "无人机航拍女人，她走过无穷碧绿的荷塘", cameraString: "无人机航拍" });
+    expect(result.subject).toEqual({ hasPerson: true, faceVisible: false, shotScale: "wide" });
+    expect(result.shot.cameraString).toBe("无人机航拍");
+  });
+
+  it("中文字段明确空镜时不启用默认演员，摄影示例不带入任何人物", async () => {
+    const card = { shotId: "a", fields: { 场景: "空镜，湖面水纹", 运镜: "环绕", 情绪: "温情", 景别: "微距" }, character: "默认模特" };
+    const router = makeRouter([skill(), skill("面部.md", "acting")]);
+    router.buildSkillContextText = () => "人物梳头，发丝扫过双眼。\n稳定环绕后停稳。";
+    const row = (await planCinematicSkills([card], {}, router)).get("a")!;
+    expect(row.subject).toEqual({ hasPerson: false, faceVisible: false, shotScale: "close" });
+    expect(row.matched.map(r => r.file)).toEqual(["温情摄影.md"]);
+    expect(row.contextText).toContain("稳定环绕后停稳");
+    expect(row.contextText).not.toMatch(/梳头|发丝|双眼/);
+    expect(router.normalizeShotMeta).toHaveBeenCalledWith(expect.objectContaining({ cameraMovement: "环绕", mood: "温情" }), expect.anything());
+  });
+
+  it("否定 cameraString 不经回退命中相反机位，也不发起无效精选", async () => {
+    const card = { shotId: "h", scene: "湖上风来", cameraString: "禁止手持", mood: "温情" };
+    const router = makeRouter();
+    const caller = vi.fn();
+    const row = (await planCinematicSkills([card], {}, router, { llmCaller: caller })).get("h")!;
+    expect(row.status).toBe("not_applicable");
+    expect(row.contextText).toBe("");
+    expect(caller).not.toHaveBeenCalled();
+    expect(normalizeCinematicSkillShot({ ...card, cameraString: "禁止手持，但可稳定环绕" }).shot.cameraString).toBe("可稳定环绕");
+  });
+
+  it("蓝图强度传到选卡，显式 0 优先。重复使用比率只在本片生效", async () => {
+    const router = makeRouter();
+    const cards = [shot, { ...shot, shotId: "SC-02", _creativeIntensity: 0 }];
+    await planCinematicSkills(cards, { config: { creativeIntensity: 0.95 } }, router);
+    await planCinematicSkills([shot], {}, router);
+    expect(router.matchSkillsV2).toHaveBeenNthCalledWith(1, expect.objectContaining({ intensity: 0.95 }), expect.objectContaining({ usedSkillRatio: {} }));
+    expect(router.matchSkillsV2).toHaveBeenNthCalledWith(2, expect.objectContaining({ intensity: 0 }), expect.objectContaining({ usedSkillRatio: { "温情摄影.md": 0.5 } }));
+    expect(router.matchSkillsV2).toHaveBeenNthCalledWith(3, expect.anything(), expect.objectContaining({ usedSkillRatio: {} }));
+  });
+});
+
+describe("空镜提示词实际使用的摄影内容", () => {
+  it("只有表演或剧情的摄影卡跳过，仍能选用后面的相容技法", async () => {
+    const bad = skill("温情剧情.md"), good = skill("静物摄影.md");
+    const router = makeRouter([bad, good]);
+    router.buildSkillContextText = ([candidate]) => candidate === bad ?
+      "◆ 技能「人物环绕」\n**士兵的情谊**：环绕喝酒的士兵。\n**孩子视角**：镜头运动跟随孩子的脚步。" :
+      "灯光从叶背透过，沿叶脉调焦。\n禁止词:\n- 台词放大情绪。";
+    const choose = vi.fn(async () => ({ picks: [{ file: good.skill.file, reason: "以叶脉调焦" }] }));
+    const result = (await planCinematicSkills([{ ...shot, scene: "一片绿叶，空镜", composition: "微距" }], {}, router, { llmCaller: choose })).get(shot.shotId)!;
+    expect(result.matched.map(row => row.file)).toEqual([good.skill.file]);
+    expect(result.contextText).toContain("沿叶脉调焦");
+    expect(result.contextText).not.toMatch(/士兵|喝酒|孩子|台词/);
+    expect(choose).toHaveBeenCalledWith(expect.not.stringContaining(bad.skill.file));
+  });
+
+  it("没有相容技法时不虚报命中，也不发起精选", async () => {
+    const router = makeRouter();
+    router.buildSkillContextText = () => "士兵的镜头运动跟随战友，特写人物表情。";
+    const choose = vi.fn();
+    const [result] = (await planCinematicSkills([{ ...shot, scene: "湖景空镜" }], {}, router, { llmCaller: choose })).values();
+    expect(result).toMatchObject({ status: "not_applicable", contextText: "", matched: [] });
+    expect(choose).not.toHaveBeenCalled();
+  });
+});

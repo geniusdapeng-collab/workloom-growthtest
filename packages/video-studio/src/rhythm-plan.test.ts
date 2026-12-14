@@ -76,3 +76,28 @@ describe("source-bound editorial rhythm", () => {
     p.soundCues = [{ atSeconds: 0.5, kind: "impact", reason: "too loud", gainDb: 10 }]; expect(() => rhythmSfxPlacements(p)).toThrow(/RHYTHM_SOUND_PLAN_INVALID/);
   });
 });
+
+describe("保护区与实测剪辑点", () => {
+  it("单段在容差内不能掩盖累计超差", () => {
+    const segments = Array.from({ length: 6 }, (_, i) => ({ id: "C" + i, sourceId: "x", inSeconds: 0, outSeconds: 0.51 }));
+    expect(codes({ segments }, { actualDurationsSeconds: segments.map(() => 16 / 30), frameToleranceSeconds: 1 / 30 })).toContain("RHYTHM_CUT_DRIFT");
+  });
+  it("短于一帧的越界仍须保护动作和整段锁", () => {
+    const segment = { id: "arrival", sourceId: "A", inSeconds: 0.01, outSeconds: 3 };
+    expect(codes({ segments: [{ ...segment, lockTrim: true }] }, { sourceDurationsSeconds: { A: 3 } })).toContain("RHYTHM_LOCKED_SOURCE_TRIMMED");
+    expect(codes({ segments: [{ ...segment, protectedRanges: [{ inSeconds: 0, outSeconds: 0.4, kind: "action", reason: "onset" }] }] })).toContain("RHYTHM_PROTECTED_CONTENT_CUT");
+    expect(codes({ segments: [segment] }, { sourceDurationsSeconds: { A: 2.99 } })).toContain("RHYTHM_SOURCE_OVERRUN");
+  });
+  it("节拍核对使用实际剪辑点", () => {
+    const p = plan();
+    p.beatToleranceSeconds = 0.01;
+    p.beatEvidence = { status: "measured", method: "threshold crossing", sourceSha256: "d".repeat(64), beatTimesSeconds: [0.5] };
+    p.segments[0]!.beatIndex = 0;
+    expect(codes(p, { actualDurationsSeconds: [0.52, 1.98, 3] })).toContain("RHYTHM_BEAT_MISALIGNED");
+  });
+  it("最后一字受保护时不能向下取整", () => {
+    const p = plan();
+    p.segments[0]!.protectedRanges = [{ inSeconds: 1.3, outSeconds: 1.5, kind: "speech", reason: "last word" }];
+    expect(codes(p, { actualDurationsSeconds: [0.49, 2, 3] })).toContain("RHYTHM_PROTECTED_CONTENT_CUT");
+  });
+});
