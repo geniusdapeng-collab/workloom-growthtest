@@ -109,3 +109,51 @@ describe("actual local rhythm edit preserves provider sources", () => {
     await expect(executeRhythmSound({ plan: p, file: silent, outputDir: root, ffmpeg: "/missing-ffmpeg", ffprobe })).rejects.toThrow(); expect(readdirSync(root)).toEqual([]);
   });
 });
+
+describe("剪辑帧分配和实际交付", () => {
+  it("剪入点位于原帧之间时，跨帧率剪辑、拼接、配音均保持计划总帧数", async () => {
+    const root = makeRoot();
+    const input = join(root, "source-25.mp4");
+    execFileSync(ffmpeg, ["-v", "error", "-nostdin", "-n", "-i", audio, "-r", "25", "-c:v", "libx264", "-c:a", "copy", input]);
+    const registry = Array.from({ length: 7 }, (_, n) => ({ sourceId: "take" + n, file: input }));
+    const p: RhythmPlanInput = {
+      segments: registry.map(({ sourceId }) => ({ id: sourceId, sourceId, inSeconds: 0.013, outSeconds: 0.523 })),
+      soundCues: [{ kind: "whoosh", atSeconds: 2.2, reason: "swing" }],
+    };
+    p.segments[0]!.protectedRanges = [{ kind: "speech", reason: "word ending", inSeconds: 0.2, outSeconds: 0.523 }];
+    const cut = await execute(p, registry, root);
+    const data = JSON.parse(readFileSync(cut.reportFile, "utf8"));
+    expect(data.allocatedFrames[0]).toBe(16);
+    expect(data.audit.measured.worstOffsetSeconds).toBeLessThan(1 / 30);
+    expect(cut.durationSeconds).toBeCloseTo(107 / 30, 7);
+    const master = join(root, "native.mp4");
+    execFileSync(process.execPath, ["--import", "tsx", join(import.meta.dirname, "compose-film.mts"), "--clips", cut.clips.join(","),
+      "--out", master, "--width", "160", "--height", "90", "--fps", "30", "--fade", "0", "--color", "none", "--native-clock"], { timeout: 60_000 });
+    const composed = JSON.parse(readFileSync(join(root, "native.av-sync.json"), "utf8"));
+    expect(composed.target.shotFrames).toEqual(data.allocatedFrames);
+    expect(composed.retimeFactor).toBe(1);
+    const sound = await executeRhythmSound({ plan: p, file: master, outputDir: root, ffmpeg, ffprobe });
+    expect(rhythmMediaFacts(sound.file, ffprobe).videoFrames).toBe(107);
+  }, 90_000);
+  it("不足一帧的台词剪切仍需句子边界", async () => {
+    const root = makeRoot();
+    await expect(execute({ segments: [{ id: "speech", sourceId: "a", inSeconds: 0.002, outSeconds: 4 }] },
+      [{ sourceId: "a", file: audio, hasSpeech: true }], root)).rejects.toThrow(/RHYTHM_SPEECH_PROTECTION_REQUIRED/);
+    expect(readdirSync(root)).toEqual([]);
+  });
+  it("保护要求无法与总时长同时满足时，写入前停止", async () => {
+    const s = sources();
+    const root = makeRoot();
+    const p: RhythmPlanInput = { segments: s.map(({ sourceId }) => ({ id: sourceId, sourceId, inSeconds: 0, outSeconds: 0.502,
+      protectedRanges: [{ kind: "action", reason: "complete", inSeconds: 0, outSeconds: 0.502 }] })) };
+    await expect(execute(p, s, root)).rejects.toThrow(/RHYTHM_FRAME_GRID_CONFLICT/);
+    expect(readdirSync(root)).toEqual([]);
+  });
+  it("声效延迟取整后超出画面时不能签回执", async () => {
+    const p: RhythmPlanInput = { segments: [{ id: "s", sourceId: "a", inSeconds: 0, outSeconds: 4 }],
+      soundCues: [{ kind: "impact", reason: "late", atSeconds: 3.9998 }] };
+    const root = makeRoot();
+    await expect(executeRhythmSound({ plan: p, file: audio, outputDir: root, ffmpeg, ffprobe })).rejects.toThrow(/RHYTHM_SOUND_CUE_INVALID/);
+    expect(readdirSync(root)).toEqual([]);
+  });
+});

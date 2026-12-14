@@ -261,7 +261,7 @@ export function computeVoiceFloor(shot: ProjectionShotInput, emotionRaw?: string
 /**
  * 在硬约束下求"最接近计划"的整数秒方案。
  * 硬约束：d[i] ≥ max(modelMin, voiceFloor[i])；d[i] ≤ modelMax；Σd = target。
- * 采用"先落硬下限、再用最大余数法把余量按计划缺口分配"的确定性算法（同输入必同输出）。
+ * 求共同伸缩系数并逐镜限制在合法区间，最后以最大余数法分配不足一秒的尾差。
  */
 export function projectShotDurations(shots: ProjectionShotInput[], options: ProjectionOptions): ProjectionResult {
   const min = Number(options.minSeconds ?? 4);
@@ -270,6 +270,9 @@ export function projectShotDurations(shots: ProjectionShotInput[], options: Proj
   if (!Number.isFinite(target) || target <= 0) {
     throw new TypeError(`[duration-projection] targetSeconds 必须为正数，收到 ${options.targetSeconds}`);
   }
+  if (![min, max].every(value => Number.isSafeInteger(value) && value > 0)) {
+    throw new TypeError("[duration-projection] 单镜上下限必须为正整数秒");
+  }
   if (min > max) throw new TypeError(`[duration-projection] min(${min}) > max(${max})`);
   if (shots.length === 0) {
     return { ok: true, entries: [], totalSeconds: 0, raisedShotIds: [] };
@@ -277,7 +280,6 @@ export function projectShotDurations(shots: ProjectionShotInput[], options: Proj
 
   const floors = shots.map((shot) => {
     const floor = computeVoiceFloor(shot, shot.emotion ?? shot.mood);
-    const plan = Math.round(Number(shot.duration ?? shot.timing?.duration ?? floor.seconds) || 0);
     /**
      * 规划模式只暂时不锁“台词硬下限”，但计划秒数也不是下限：
      * 15s 六镜常被模型写成 2.5s/镜，四舍五入后会变成 18s；
@@ -290,7 +292,8 @@ export function projectShotDurations(shots: ProjectionShotInput[], options: Proj
   const capacity = shots.length * max;
 
   const entries: ProjectionEntry[] = floors.map(({ shot, floor, lower }) => {
-    const plan = Math.round(Number(shot.duration ?? shot.timing?.duration ?? lower) || lower);
+    const requested = Number(shot.duration ?? shot.timing?.duration);
+    const plan = Number.isFinite(requested) && requested > 0 ? requested : lower;
     return {
       shotId: shot.shotId,
       planSeconds: plan,
@@ -355,33 +358,32 @@ export function projectShotDurations(shots: ProjectionShotInput[], options: Proj
     };
   }
 
-  let remaining = target - lowerSum;
-  // 按"计划缺口"分配余量；缺口为 0 的镜头进入等权补充轮次
-  const order = entries
-    .map((entry, index) => ({ entry, index }))
-    .sort((a, b) => {
-      const gapA = Math.max(0, a.entry.planSeconds - a.entry.seconds);
-      const gapB = Math.max(0, b.entry.planSeconds - b.entry.seconds);
-      if (gapB !== gapA) return gapB - gapA;
-      return a.entry.shotId.localeCompare(b.entry.shotId);
-    });
-
-  let guard = 0;
-  while (remaining > 0 && guard < shots.length * (max + 2)) {
-    guard += 1;
-    let moved = false;
-    for (const { entry } of order) {
-      if (remaining <= 0) break;
-      const room = max - entry.seconds;
-      if (room <= 0) continue;
-      const gap = Math.max(0, entry.planSeconds - entry.seconds);
-      const step = gap > 0 ? Math.min(gap, room, remaining) : Math.min(1, room, remaining);
-      if (step <= 0) continue;
-      entry.seconds += step;
-      remaining -= step;
-      moved = true;
+  // 所有未触及边界的镜头保持原计划比例。同一镜头的硬下限来自模型及完整台词。
+  // 截断后的总时长随比例单调不减，先求连续解，再按原镜序打破余数平局。
+  const quota = (entry: ProjectionEntry, scale: number) =>
+    Math.min(max, Math.max(entry.seconds, entry.planSeconds * scale));
+  let low = 0;
+  let high = entries.reduce((upper, entry) => Math.max(upper, max / entry.planSeconds), 0);
+  if (!Number.isFinite(high)) throw new TypeError("[duration-projection] 镜长超出可计算范围");
+  for (let iteration = 0; iteration < 64; iteration++) {
+    const mid = low + (high - low) / 2;
+    const sum = entries.reduce((total, entry) => total + quota(entry, mid), 0);
+    if (sum > target) high = mid;
+    else low = mid;
+  }
+  let remaining = target;
+  const order = entries.map((entry, index) => {
+    const exact = quota(entry, low);
+    entry.seconds = Math.floor(exact);
+    remaining -= entry.seconds;
+    return { entry, index, fraction: exact - entry.seconds };
+  }).sort((a, b) => b.fraction - a.fraction || a.index - b.index);
+  for (const { entry } of order) {
+    if (remaining === 0) break;
+    if (entry.seconds < max) {
+      entry.seconds++;
+      remaining--;
     }
-    if (!moved) break;
   }
 
   if (remaining > 0) {
